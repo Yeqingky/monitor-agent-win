@@ -21,6 +21,7 @@ RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --targe
 ```
 
 Windows 交叉编译需要 `x86_64-w64-mingw32-gcc`. 本机没有 Windows runtime 时, 至少执行 Windows target 的 `cargo check`.
+`clippy.toml` 允许测试使用 `unwrap`; 非测试代码中的 `unwrap`, `dbg!` 与 `todo!` 由 `[lints.clippy]` 拦截.
 
 ## 版本控制和发布
 

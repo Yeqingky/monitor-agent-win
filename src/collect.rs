@@ -165,7 +165,9 @@ pub struct Metrics {
     pub boot_id: String,
     pub iface: String,
     pub uptime: u64,
+    #[serde(serialize_with = "hundredths")]
     pub cpu: f32,
+    #[serde(serialize_with = "hundredths_each")]
     pub load: [f32; 3],
     pub mem_total: u64,
     pub mem_used: u64,
@@ -180,6 +182,22 @@ pub struct Metrics {
     pub tcp: u32,
     pub udp: u32,
     pub procs: u32,
+}
+
+/// Two decimal places on the wire: what the themes show for the load averages,
+/// one more than they show for CPU. Unrounded, an `f32` widened to `f64` prints
+/// as `0.15000000596046448`: the CPU figure and the three load averages would
+/// take 93 bytes of a 471-byte report.
+fn hundredths<S: serde::Serializer>(value: &f32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(round2(*value))
+}
+
+fn hundredths_each<S: serde::Serializer>(values: &[f32; 3], s: S) -> Result<S::Ok, S::Error> {
+    values.map(round2).serialize(s)
+}
+
+fn round2(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
 }
 
 pub struct Collector {
@@ -478,12 +496,22 @@ fn addresses() -> (String, String) {
     let held: Vec<IpAddr> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter(|iface| {
-            lends_address(&iface.name, iface.ip()) && !iface.is_link_local() && iface.is_oper_up()
-        })
+        .filter(|iface| reportable(&iface.name, iface.ip(), iface.is_oper_up()))
         .map(|iface| iface.ip())
         .collect();
     (pick_address(&held, false), pick_address(&held, true))
+}
+
+/// Whether an address held by interface `name` may be reported as this
+/// machine's: one the interface lends, not link-local, on an interface that is
+/// up. Link-local addresses sit on every interface that has IPv6; where nothing
+/// public outranks them in [`pick_address`] they would be reported.
+fn reportable(name: &str, ip: IpAddr, up: bool) -> bool {
+    let link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    up && !link_local && lends_address(name, ip)
 }
 
 /// Whether an address on this adapter may be the machine's own. A filtered
@@ -729,6 +757,31 @@ mod tests {
         let metrics = Metrics { iface: "Ethernet,-vEthernet (WSL)".into(), ..Metrics::default() };
         let json = serde_json::to_value(metrics).unwrap();
         assert_eq!(json["iface"], "Ethernet,-vEthernet (WSL)");
+    }
+
+    #[test]
+    fn figures_with_a_fraction_go_out_at_two_places() {
+        let m = Metrics { cpu: 1.995, load: [0.15, 0.12, 7.0], ..Metrics::default() };
+        let text = serde_json::to_value(&m).unwrap().to_string();
+        assert!(text.contains(r#""cpu":2.0,"#), "{text}");
+        assert!(text.contains(r#""load":[0.15,0.12,7.0]"#), "{text}");
+    }
+
+    #[test]
+    fn only_an_up_interfaces_own_routable_address_is_reported() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(reportable("Ethernet", ip("10.0.0.2"), true));
+        assert!(reportable("Ethernet", ip("2001:db8::2"), true));
+        // On a host with only a private v4 and no global v6, as behind NAT,
+        // nothing public outranks these in `pick_address`.
+        assert!(!reportable("Loopback", ip("127.0.0.1"), true), "loopback");
+        assert!(!reportable("Loopback", ip("::1"), true));
+        assert!(
+            !reportable("Ethernet", ip("fe80::5054:ff:fe12:3456"), true),
+            "link-local v6 sits on every interface"
+        );
+        assert!(!reportable("Ethernet", ip("169.254.10.1"), true), "link-local v4");
+        assert!(!reportable("Ethernet", ip("203.0.113.9"), false), "an interface that is down");
     }
 
     #[test]
