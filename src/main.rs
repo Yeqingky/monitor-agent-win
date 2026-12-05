@@ -762,6 +762,24 @@ async fn send(
         .context("write")
 }
 
+/// An error and its causes joined by `: ` as `{:#}` prints them, skipping a
+/// cause whose text the line already ends with. Tungstenite folds its source
+/// into its own message, so `{:#}` alone would print the cause twice:
+/// `IO error: Connection reset by peer (os error 104): Connection reset by peer (os error 104)`.
+fn causes(e: &anyhow::Error) -> String {
+    let mut line = String::new();
+    for cause in e.chain().map(ToString::to_string) {
+        if line.ends_with(&cause) {
+            continue;
+        }
+        if !line.is_empty() {
+            line.push_str(": ");
+        }
+        line.push_str(&cause);
+    }
+    line
+}
+
 async fn send_or_stop(
     ws: &mut (impl Sink<Message, Error = WsError> + Unpin),
     message: Message,
@@ -819,7 +837,7 @@ async fn run_agent(args: Args, mut shutdown: watch::Receiver<bool>) -> Result<()
             return Ok(());
         }
         if let Err(error) = result {
-            agent_log!("session ended: {error:#}");
+            agent_log!("session ended: {}", causes(&error));
         }
         wait = reconnect_wait(wait, connected.map_or(Duration::ZERO, |t: Instant| t.elapsed()));
         tokio::select! {
@@ -912,7 +930,7 @@ async fn session(
         _ = shutdown.changed() => return Ok(()),
     };
     let (mut ws, peer) = connect_result
-        .with_context(|| format!("no connection after {}s", CONNECT_DEADLINE.as_secs()))?
+        .map_err(|_| anyhow!("no connection after {}s", CONNECT_DEADLINE.as_secs()))?
         .context("connect")?;
     agent_log!("connected to {peer}");
     *connected = Some(Instant::now());
@@ -1087,7 +1105,7 @@ async fn glimpse(url: String, token: String, host: String, port: u16, v6: bool) 
                 agent_log!("the hub answered {status} on its echo route over {family}; its exit there is not recorded");
                 return;
             }
-            Ok(Err(e)) => agent_log!("the hub could not be reached over {family}: {e:#}"),
+            Ok(Err(e)) => agent_log!("the hub could not be reached over {family}: {}", causes(&e)),
             Err(_) => agent_log!("the hub could not be reached over {family}: no answer"),
         }
         if attempt < GLIMPSE_TRIES {
@@ -1132,7 +1150,8 @@ async fn dial(host: &str, port: u16, prefer_v4: bool) -> Result<TcpStream> {
     let mut addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((host, port)).await.with_context(|| format!("resolve {host}"))?.collect();
     sort_addresses(&mut addrs, prefer_v4);
-    connect_first(&addrs).await.with_context(|| format!("connect {host}"))
+    // Each failure already names its address, the host as resolved.
+    connect_first(&addrs).await.context("connect")
 }
 
 async fn connect_first(addrs: &[std::net::SocketAddr]) -> Result<TcpStream> {
@@ -1384,6 +1403,29 @@ mod tests {
         let live = listener.local_addr().unwrap();
         let stream = connect_first(&[dead, live]).await.unwrap();
         assert_eq!(stream.peer_addr().unwrap(), live);
+    }
+
+    #[test]
+    fn a_log_line_names_each_cause_once() {
+        use tokio_tungstenite::tungstenite::error::ProtocolError;
+        for e in [
+            WsError::Io(std::io::ErrorKind::ConnectionReset.into()),
+            WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+        ] {
+            let e = anyhow::Error::new(e).context("write");
+            let (line, cause) = (causes(&e), e.root_cause().to_string());
+            assert!(line.starts_with("write: "), "{line}");
+            assert_eq!(line.matches(&cause).count(), 1, "{line}");
+        }
+        // A cause the message above it does not repeat stays in the line.
+        assert_eq!(causes(&anyhow!("reset").context("write")), "write: reset");
+    }
+
+    #[tokio::test]
+    async fn a_failed_dial_names_the_address_once() {
+        let line = causes(&dial("127.0.0.1", 1, false).await.unwrap_err());
+        assert!(line.starts_with("connect: 127.0.0.1:1: "), "{line}");
+        assert_eq!(line.matches("127.0.0.1").count(), 1, "{line}");
     }
 
     #[test]
