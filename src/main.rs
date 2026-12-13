@@ -576,13 +576,11 @@ fn run_foreground(args: Args) -> Result<()> {
     runtime.block_on(run_agent(args, shutdown_rx))
 }
 
-fn run_service(arguments: Vec<OsString>) -> Result<()> {
-    let mut raw: Vec<String> = arguments.into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
-    // SCM may include the registered service name as argv[0] for ServiceMain.
-    if raw.first().is_some_and(|arg| arg != "service" && !arg.starts_with('-')) {
-        raw.remove(0);
-    }
-    let service_name = parse_service_name(raw.iter().cloned())?;
+fn run_service() -> Result<()> {
+    // ServiceMain receives StartService arguments. The installed ImagePath
+    // options, including the configuration path, belong to the process.
+    let options = std::env::args().skip(2).collect::<Vec<_>>();
+    let service_name = parse_service_name(options.iter().cloned())?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let event_handler = move |event| match event {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
@@ -603,7 +601,6 @@ fn run_service(arguments: Vec<OsString>) -> Result<()> {
         process_id: None,
     })?;
 
-    let options = raw.into_iter().filter(|arg| arg != "service");
     let args = match parse_options(options) {
         Ok(args) => args,
         Err(error) => {
@@ -645,8 +642,8 @@ fn run_service(arguments: Vec<OsString>) -> Result<()> {
 
 define_windows_service!(ffi_service_main, service_main);
 
-fn service_main(arguments: Vec<OsString>) {
-    if let Err(error) = run_service(arguments) {
+fn service_main(_arguments: Vec<OsString>) {
+    if let Err(error) = run_service() {
         agent_log!("service failed: {error:#}");
     }
 }
