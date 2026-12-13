@@ -1,9 +1,10 @@
 //! monitor-agent: reports one host to a monitor hub over WebSocket.
 
 mod collect;
+mod services;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::Write,
@@ -437,37 +438,13 @@ fn open_service(service_name: &str, access: ServiceAccess) -> Result<windows_ser
     Ok(manager.open_service(service_name, access)?)
 }
 
-fn configured_service_names() -> Result<Vec<String>> {
-    let installed_path = installed_binary_path();
-    let root = installed_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut names = HashSet::new();
-    let Ok(entries) = fs::read_dir(root) else { return Ok(Vec::new()) };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("env") {
-            continue;
-        }
-        let fallback = if path.file_name().and_then(|name| name.to_str()) == Some(CONFIG_FILE_NAME) {
-            DEFAULT_SERVICE_NAME.to_owned()
-        } else {
-            path.file_stem().and_then(|name| name.to_str()).unwrap_or_default().to_owned()
-        };
-        let name = read_config(&path)
-            .ok()
-            .and_then(|values| values.get("MONITOR_SERVICE_NAME").cloned())
-            .unwrap_or(fallback);
-        if validate_service_name(&name).is_ok() {
-            names.insert(name);
-        }
-    }
-    Ok(names.into_iter().collect())
-}
-
 fn stop_running_services() -> Result<Vec<String>> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP;
     let mut stopped = Vec::new();
-    for name in configured_service_names()? {
+    for installation in services::installed()? {
+        let name = installation.name;
+        agent_log!("checking service {name} using {}", installation.config.display());
         let Ok(service) = manager.open_service(&name, access) else { continue };
         if service.query_status()?.current_state != ServiceState::Stopped {
             stop_and_wait(&service, &name)?;
