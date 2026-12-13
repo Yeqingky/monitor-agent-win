@@ -9,6 +9,7 @@ use windows_sys::Win32::{
 pub struct Installation {
     pub name: String,
     pub config: PathBuf,
+    pub running: bool,
 }
 
 unsafe fn wide_string(ptr: *const u16) -> OsString {
@@ -34,7 +35,7 @@ fn command_line(command: &Path) -> Result<Vec<OsString>> {
     Ok(args)
 }
 
-pub fn installation(name: &str, command: &Path) -> Result<Option<Installation>> {
+pub fn installation(name: &str, command: &Path, running: bool) -> Result<Option<Installation>> {
     let args = command_line(command)?;
     if !args.first().is_some_and(|exe| exe.eq_ignore_ascii_case(installed_binary_path().as_os_str()))
         || !args.get(1).is_some_and(|arg| arg == "service")
@@ -47,7 +48,7 @@ pub fn installation(name: &str, command: &Path) -> Result<Option<Installation>> 
         .find(|pair| pair[0] == "--config")
         .map(|pair| PathBuf::from(&pair[1]))
         .unwrap_or_else(|| default_config_path(name));
-    Ok(Some(Installation { name: name.to_owned(), config }))
+    Ok(Some(Installation { name: name.to_owned(), config, running }))
 }
 
 pub fn installed() -> Result<Vec<Installation>> {
@@ -95,7 +96,11 @@ fn enumerate(scm: SC_HANDLE, manager: &ServiceManager) -> Result<Vec<Installatio
             let name = unsafe { wide_string(record.lpServiceName) };
             let Ok(service) = manager.open_service(&name, ServiceAccess::QUERY_CONFIG) else { continue };
             let Ok(config) = service.query_config() else { continue };
-            if let Some(entry) = installation(&name.to_string_lossy(), &config.executable_path)? {
+            if let Some(entry) = installation(
+                &name.to_string_lossy(),
+                &config.executable_path,
+                record.ServiceStatusProcess.dwCurrentState != SERVICE_STOPPED,
+            )? {
                 found.push(entry);
             }
         }
@@ -111,7 +116,30 @@ fn detects_custom_config_from_image_path() {
         r#""{}" service --config "D:\My Agent\custom.env" --service-name other"#,
         installed_binary_path().display()
     );
-    let entry = installation("other", Path::new(&cmd)).unwrap().unwrap();
+    let entry = installation("other", Path::new(&cmd), true).unwrap().unwrap();
     assert_eq!(entry.config, Path::new(r"D:\My Agent\custom.env"));
-    assert!(installation("other", Path::new("other.exe service")).unwrap().is_none());
+    assert!(installation("other", Path::new("other.exe service"), false).unwrap().is_none());
+}
+
+pub fn set_start(name: &str, start: ServiceStartType) -> Result<()> {
+    let service = open_service(name, ServiceAccess::CHANGE_CONFIG)?;
+    let success = unsafe {
+        ChangeServiceConfigW(
+            service.raw_handle(),
+            SERVICE_NO_CHANGE,
+            start.to_raw(),
+            SERVICE_NO_CHANGE,
+            null(),
+            null(),
+            std::ptr::null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    };
+    if success == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
 }

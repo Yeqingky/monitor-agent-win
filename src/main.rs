@@ -1,6 +1,7 @@
 //! monitor-agent: reports one host to a monitor hub over WebSocket.
 
 mod collect;
+mod profiles;
 mod services;
 
 use std::{
@@ -53,7 +54,6 @@ struct Args {
     /// Permits plain HTTP to a hub reached at ip:port with no TLS in front.
     /// Off by default: the token would otherwise travel in the clear.
     insecure: bool,
-    config_path: PathBuf,
 }
 
 const DEFAULT_SERVICE_NAME: &str = "monitor-agent";
@@ -79,8 +79,8 @@ Commands:
 Options:
   --server <url>       Hub base URL, e.g. https://hub.example.com
   --token <token>      Node token from the hub panel
-  --config <path>      Config file (default: per-service ProgramData path)
-  --service-name <name> Service name (default: monitor-agent)
+  --config <path>      Config input (install imports into ProgramData\monitor-agent\agent.env)
+  --service-name <name> Connection name (default: monitor-agent)
   --interval <secs>    Report interval (default 1)
   --iface <list>       Select adapter aliases; -name excludes from defaults
                        (e.g. Ethernet,-vEthernet (WSL))
@@ -94,17 +94,27 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-fn parse_args() -> Result<Args> {
-    parse_options(std::env::args().skip(1))
+fn parse_args() -> Result<Vec<Args>> {
+    let options = std::env::args().skip(1).collect::<Vec<_>>();
+    if options.is_empty() || (options.len() == 2 && options[0] == "--config") {
+        let file = options.get(1).map(PathBuf::from).unwrap_or_else(profiles::path);
+        if let Some(profiles) = profiles::shared(&file)? {
+            return profiles::active(profiles);
+        }
+    }
+    Ok(vec![parse_options(options, None, None)?])
 }
 
-fn parse_options<I>(args: I) -> Result<Args>
+fn parse_options<I>(
+    args: I,
+    supplied: Option<&HashMap<String, String>>,
+    profiles: Option<&profiles::Profiles>,
+) -> Result<Args>
 where
     I: IntoIterator<Item = String>,
 {
     let (mut server, mut token, mut interval, mut iface, mut insecure) = (None, None, None, None, None);
     let mut config_path = None;
-    let mut explicit_config = false;
     let mut service_name = None;
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -114,7 +124,6 @@ where
             "--token" => token = Some(value()?),
             "--config" => {
                 config_path = Some(PathBuf::from(value()?));
-                explicit_config = true;
             }
             "--service-name" => service_name = Some(value()?),
             "--interval" => {
@@ -131,13 +140,14 @@ where
         .or_else(|| std::env::var("MONITOR_SERVICE_NAME").ok())
         .unwrap_or_else(|| DEFAULT_SERVICE_NAME.to_owned());
     validate_service_name(&service_name)?;
-    let config_path = absolute_path(&config_path.unwrap_or_else(|| default_config_path(&service_name)))?;
-    let config = if config_path.exists() {
-        read_config(&config_path)?
-    } else if explicit_config {
-        bail!("config file does not exist: {}", config_path.display())
+    let config = if let Some(values) = supplied {
+        values.clone()
+    } else if let Some(file) = config_path {
+        profiles::select(&absolute_path(&file)?, &service_name)?
+    } else if let Some(all) = profiles {
+        all.get(&service_name.to_ascii_lowercase()).map(|p| profiles::fields(&p.args)).unwrap_or_default()
     } else {
-        HashMap::new()
+        profiles::defaults(&service_name)?
     };
     let config_value = |name: &str| config.get(name).map(String::as_str);
 
@@ -173,7 +183,7 @@ where
             },
         },
     };
-    Ok(Args { server, token, interval: interval.clamp(1, 3600), ifaces, service_name, insecure, config_path })
+    Ok(Args { server, token, interval: interval.clamp(1, 3600), ifaces, service_name, insecure })
 }
 
 fn default_config_path(service_name: &str) -> PathBuf {
@@ -230,8 +240,12 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
 }
 
 fn read_config(path: &Path) -> Result<HashMap<String, String>> {
+    parse_config(&fs::read_to_string(path)?, path)
+}
+
+fn parse_config(text: &str, path: &Path) -> Result<HashMap<String, String>> {
     let mut values = HashMap::new();
-    for line in fs::read_to_string(path)?.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -257,25 +271,6 @@ fn validate_config_value(name: &str, value: &str) -> Result<()> {
         bail!("{name} contains a line break");
     }
     Ok(())
-}
-
-fn write_config(args: &Args) -> Result<()> {
-    validate_config_value("server", &args.server)?;
-    validate_config_value("token", &args.token)?;
-    validate_config_value("iface", args.ifaces.spec())?;
-    if let Some(parent) = args.config_path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let content = format!(
-        "MONITOR_SERVICE_NAME={}\nMONITOR_SERVER={}\nMONITOR_TOKEN={}\nMONITOR_INTERVAL={}\nMONITOR_IFACE={}\nMONITOR_INSECURE={}\n",
-        args.service_name,
-        args.server,
-        args.token,
-        args.interval,
-        args.ifaces.spec(),
-        if args.insecure { 1 } else { 0 },
-    );
-    write_private(&args.config_path, content.as_bytes())
 }
 
 fn write_private(path: &Path, content: &[u8]) -> Result<()> {
@@ -325,31 +320,19 @@ fn harden_config(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn current_service_name() -> String {
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        if arg == "--service-name" {
-            if let Some(name) = it.next() {
-                if validate_service_name(&name).is_ok() {
-                    return name;
-                }
-            }
-        }
-    }
-    DEFAULT_SERVICE_NAME.to_owned()
+fn log_path() -> PathBuf {
+    profiles::path().with_file_name(LOG_FILE_NAME)
 }
 
-fn log_path() -> PathBuf {
-    let service_name = current_service_name();
-    let filename = if service_name == DEFAULT_SERVICE_NAME {
-        LOG_FILE_NAME.to_owned()
-    } else {
-        format!("{service_name}.log")
-    };
-    default_config_path(&service_name).with_file_name(filename)
-}
+tokio::task_local! { static CONNECTION: String; }
 
 fn log_line(line: &str) {
+    let tagged = CONNECTION.try_with(|name| format!("[{name}] {line}"));
+    let line = tagged.as_deref().unwrap_or(line);
+    if cfg!(test) {
+        eprintln!("{line}");
+        return;
+    }
     let path = log_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -364,14 +347,6 @@ macro_rules! agent_log {
     ($($arg:tt)*) => {{
         log_line(&format!($($arg)*));
     }};
-}
-
-fn service_display_name(service_name: &str) -> String {
-    if service_name == DEFAULT_SERVICE_NAME {
-        SERVICE_DISPLAY_NAME.to_owned()
-    } else {
-        format!("{SERVICE_DISPLAY_NAME} ({service_name})")
-    }
 }
 
 fn installed_binary_path() -> PathBuf {
@@ -400,10 +375,10 @@ fn prepare_binary_copy() -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((target, Some(pending)))
 }
 
-fn service_info(args: &Args, binary_path: &Path) -> Result<ServiceInfo> {
-    Ok(ServiceInfo {
-        name: OsString::from(&args.service_name),
-        display_name: OsString::from(service_display_name(&args.service_name)),
+fn service_info(config_path: &Path, binary_path: &Path) -> ServiceInfo {
+    ServiceInfo {
+        name: OsString::from(DEFAULT_SERVICE_NAME),
+        display_name: OsString::from(SERVICE_DISPLAY_NAME),
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
@@ -411,14 +386,14 @@ fn service_info(args: &Args, binary_path: &Path) -> Result<ServiceInfo> {
         launch_arguments: vec![
             OsString::from("service"),
             OsString::from("--config"),
-            args.config_path.as_os_str().to_owned(),
+            config_path.as_os_str().to_owned(),
             OsString::from("--service-name"),
-            OsString::from(&args.service_name),
+            OsString::from(DEFAULT_SERVICE_NAME),
         ],
         dependencies: Vec::new(),
         account_name: None,
         account_password: None,
-    })
+    }
 }
 
 fn open_service(service_name: &str, access: ServiceAccess) -> Result<windows_service::service::Service> {
@@ -467,11 +442,14 @@ fn start_and_wait(name: &str) -> Result<()> {
     bail!("{name} did not start within 30 seconds")
 }
 
-fn install_service(args: Args) -> Result<()> {
+fn install_service(options: Vec<String>) -> Result<()> {
     let _lock = install_lock()?;
-    ws_url(&args.server, args.insecure)?;
     let installations = services::installed()?;
-    let old_config = match fs::read(&args.config_path) {
+    let profiles = profiles::prepare(options, &installations)?;
+    let content = profiles::encode(&profiles)?;
+    let config_path = profiles::path();
+    let mut disabled = Vec::new();
+    let old_config = match fs::read(&config_path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.into()),
@@ -485,8 +463,8 @@ fn install_service(args: Args) -> Result<()> {
         | ServiceAccess::START
         | ServiceAccess::STOP
         | ServiceAccess::DELETE;
-    let previous = installations.iter().find(|entry| entry.name.eq_ignore_ascii_case(&args.service_name));
-    let mut service = previous.map(|_| manager.open_service(&args.service_name, access)).transpose()?;
+    let previous = installations.iter().find(|entry| entry.name.eq_ignore_ascii_case(DEFAULT_SERVICE_NAME));
+    let mut service = previous.map(|_| manager.open_service(DEFAULT_SERVICE_NAME, access)).transpose()?;
     let (binary_path, pending) = prepare_binary_copy()?;
     let backup = binary_path.with_extension("exe.rollback");
     let mut stopped = Vec::new();
@@ -494,17 +472,24 @@ fn install_service(args: Args) -> Result<()> {
     let mut replaced = false;
     let mut written = false;
     let mut changed = false;
-    let mut started = Vec::new();
+    let mut started = false;
     let result = (|| -> Result<()> {
         if pending.is_some() && binary_path.try_exists()? {
             fs::hard_link(&binary_path, &backup).context("cannot preserve previous executable")?;
             backup_created = true;
         }
         for entry in &installations {
-            if pending.is_none() && !entry.name.eq_ignore_ascii_case(&args.service_name) {
-                continue;
+            let instance = open_service(
+                &entry.name,
+                ServiceAccess::QUERY_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::STOP,
+            )?;
+            if !entry.name.eq_ignore_ascii_case(DEFAULT_SERVICE_NAME) {
+                let previous_start = instance.query_config()?.start_type;
+                if previous_start != ServiceStartType::Disabled {
+                    services::set_start(&entry.name, ServiceStartType::Disabled)?;
+                    disabled.push((&entry.name, previous_start));
+                }
             }
-            let instance = open_service(&entry.name, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?;
             if instance.query_status()?.current_state != ServiceState::Stopped {
                 stopped.push(entry.name.clone());
                 stop_and_wait(&instance, &entry.name)?;
@@ -514,9 +499,9 @@ fn install_service(args: Args) -> Result<()> {
             fs::rename(path, &binary_path).context("replace installed executable")?;
             replaced = true;
         }
-        write_config(&args)?;
+        write_private(&config_path, content.as_bytes())?;
         written = true;
-        let info = service_info(&args, &binary_path)?;
+        let info = service_info(&config_path, &binary_path);
         if let Some(existing) = &service {
             existing.change_config(&info)?;
         } else {
@@ -524,14 +509,8 @@ fn install_service(args: Args) -> Result<()> {
         }
         changed = true;
         configure_recovery(service.as_ref().context("missing service handle")?)?;
-        started.push(args.service_name.clone());
-        start_and_wait(&args.service_name)?;
-        for name in &stopped {
-            if !name.eq_ignore_ascii_case(&args.service_name) {
-                started.push(name.clone());
-                start_and_wait(name)?;
-            }
-        }
+        started = true;
+        start_and_wait(DEFAULT_SERVICE_NAME)?;
         Ok(())
     })();
     if let Some(path) = pending {
@@ -544,17 +523,14 @@ fn install_service(args: Args) -> Result<()> {
                 failures.push(format!("{err:#}"));
             }
         };
-        for name in started {
-            recover(stop_service(&name));
+        if started {
+            recover(stop_service(DEFAULT_SERVICE_NAME));
         }
         if changed {
             if let Some(service) = service {
                 if let Some(old) = previous {
-                    let mut original = args.clone();
-                    original.config_path = old.config.clone();
                     recover(
-                        service_info(&original, &binary_path)
-                            .and_then(|info| Ok(service.change_config(&info)?)),
+                        service.change_config(&service_info(&old.config, &binary_path)).map_err(Into::into),
                     );
                 } else {
                     recover(service.delete().map_err(Into::into));
@@ -563,8 +539,8 @@ fn install_service(args: Args) -> Result<()> {
         }
         if written {
             recover(match old_config {
-                Some(bytes) => write_private(&args.config_path, &bytes),
-                None => fs::remove_file(&args.config_path).map_err(Into::into),
+                Some(bytes) => write_private(&config_path, &bytes),
+                None => fs::remove_file(&config_path).map_err(Into::into),
             });
         }
         if replaced {
@@ -579,6 +555,9 @@ fn install_service(args: Args) -> Result<()> {
         } else if backup_created {
             recover(fs::remove_file(&backup).map_err(Into::into));
         }
+        for (name, mode) in disabled {
+            recover(services::set_start(name, mode));
+        }
         for name in stopped {
             recover(start_and_wait(&name).with_context(|| format!("restart {name}")));
         }
@@ -590,7 +569,10 @@ fn install_service(args: Args) -> Result<()> {
     if backup_created {
         fs::remove_file(backup)?;
     }
-    println!("installed and started {}", args.service_name);
+    println!(
+        "installed {DEFAULT_SERVICE_NAME} with {} active connections",
+        profiles.values().filter(|p| p.enabled).count()
+    );
     Ok(())
 }
 
@@ -645,10 +627,10 @@ fn status_service(service_name: &str) -> Result<()> {
     Ok(())
 }
 
-fn run_foreground(args: Args) -> Result<()> {
+fn run_foreground(args: Vec<Args>) -> Result<()> {
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    runtime.block_on(run_agent(args, shutdown_rx))
+    runtime.block_on(profiles::run(args, shutdown_rx))
 }
 
 fn run_service() -> Result<()> {
@@ -676,7 +658,7 @@ fn run_service() -> Result<()> {
         process_id: None,
     })?;
 
-    let args = match parse_options(options) {
+    let args = match profiles::service_args(options, &service_name) {
         Ok(args) => args,
         Err(error) => {
             let _ = status_handle.set_service_status(ServiceStatus {
@@ -701,7 +683,7 @@ fn run_service() -> Result<()> {
         process_id: Some(std::process::id()),
     })?;
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let result = runtime.block_on(run_agent(args, shutdown_rx));
+    let result = runtime.block_on(profiles::run(args, shutdown_rx));
     let exit_code = if result.is_ok() { ServiceExitCode::NO_ERROR } else { ServiceExitCode::Win32(1) };
     let _ = status_handle.set_service_status(ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
@@ -917,11 +899,10 @@ fn remaining(last_frame: Instant) -> Duration {
 fn main() -> Result<()> {
     let command = std::env::args().nth(1);
     let result = match command.as_deref() {
-        Some("install") => install_service(parse_options(std::env::args().skip(2))?),
-        Some("uninstall") => uninstall_service(&parse_service_name(std::env::args().skip(2))?),
-        Some("start") => start_service(&parse_service_name(std::env::args().skip(2))?),
-        Some("stop") => stop_service(&parse_service_name(std::env::args().skip(2))?),
-        Some("status") => status_service(&parse_service_name(std::env::args().skip(2))?),
+        Some("install") => install_service(std::env::args().skip(2).collect()),
+        Some(operation @ ("uninstall" | "start" | "stop" | "status")) => {
+            profiles::manage(operation, std::env::args().skip(2).collect())
+        }
         Some("service") => start_service_dispatcher(&parse_service_name(std::env::args().skip(2))?),
         _ => run_foreground(parse_args()?),
     };

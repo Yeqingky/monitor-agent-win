@@ -42,8 +42,8 @@
 `install` 会执行以下操作:
 
 - 将当前 exe 复制到 `%ProgramData%\monitor-agent\monitor-agent.exe`, Windows Service 始终使用这个副本.
-- 更新共享 exe 时会暂时停止已配置的 agent 实例, 完成后恢复.
-- 默认配置写入 `%ProgramData%\monitor-agent\agent.env`, 其他服务名写入 `%ProgramData%\monitor-agent\<service-name>.env`.
+- 一个 `monitor-agent` 服务进程同时连接多个节点, 配置统一写入 `%ProgramData%\monitor-agent\agent.env`.
+- 更新会短暂停止服务. 如果升级失败, 安装程序会尝试恢复原程序、配置、旧服务启动方式和运行状态.
 - 使用 `icacls` 移除继承权限, 只允许 `SYSTEM` 和本机 Administrators 读取配置.
 - 注册名为 `monitor-agent` 的 Windows Service.
 - 配置 delayed auto-start.
@@ -58,6 +58,10 @@
 .\monitor-agent.exe install
 ```
 
+首次执行新版 `install` 时自动合并旧服务登记的配置, 包括 `--config` 指定的外部文件. 运行中的实例会启用, 已停止的实例会保留为停用连接. 旧的非默认服务会停用, 单独的旧配置文件保留作备份. 再次安装以合并后的 `agent.env` 为准. 如果两个旧服务已经共用同一个文件, 请先恢复各自的配置, 避免错误复用 Token.
+
+配置文件使用 `MONITOR_PROFILE_COUNT` 表示连接数量. 每组键以 `MONITOR_0_`、`MONITOR_1_` 等开头, 各自保存 `SERVICE_NAME`、`SERVER`、`TOKEN`、`INTERVAL`、`IFACE`、`INSECURE`、`ENABLED` 和 `REMOVED`. 手动修改后重启服务生效.
+
 覆盖更新:
 ```powershell
 .\monitor-agent.exe install --server https://example.com --token <token>
@@ -71,7 +75,7 @@
 .\monitor-agent.exe stop
 .\monitor-agent.exe uninstall
 
-# Manage another independent agent instance.
+# 管理单条连接
 .\monitor-agent.exe install --service-name monitor-agent-backup --server https://example.com --token <token>
 .\monitor-agent.exe status --service-name monitor-agent-backup
 .\monitor-agent.exe start --service-name monitor-agent-backup
@@ -79,7 +83,7 @@
 .\monitor-agent.exe uninstall --service-name monitor-agent-backup
 ```
 
-`uninstall` 只删除指定服务, 保留对应配置文件, 便于重新安装. 如需删除 token, 请在确认后手动删除 `%ProgramData%\monitor-agent`.
+不带 `--service-name` 时管理整个服务. 显式指定连接名时, `start`、`stop` 和 `uninstall` 仅修改该连接的配置, 通过重启共享服务生效, 其他连接会短暂重连. `status` 显示连接启用状态与服务状态. 卸载最后一条连接会移除共享服务. 卸载保留配置及 Token, 使用同名 `install` 可恢复.
 
 ## 前台运行
 
@@ -91,14 +95,14 @@
 
 ## 环境变量/参数
 
-支持环境变量 `MONITOR_SERVICE_NAME`, `MONITOR_SERVER`, `MONITOR_TOKEN`, `MONITOR_INTERVAL`, `MONITOR_IFACE` 和 `MONITOR_INSECURE`. 配置文件优先于环境变量, 命令行参数优先于配置文件. `MONITOR_NICS` 与 `--nics` 保留为旧配置兼容入口. 重复执行 `install` 且服务名相同会更新该服务和配置; 使用不同服务名即可共存多个 agent.
+支持环境变量 `MONITOR_SERVICE_NAME`, `MONITOR_SERVER`, `MONITOR_TOKEN`, `MONITOR_INTERVAL`, `MONITOR_IFACE` 和 `MONITOR_INSECURE`. 配置文件优先于环境变量, 命令行参数优先于配置文件. `MONITOR_NICS` 与 `--nics` 保留为旧配置兼容入口. 重复执行 `install` 时, 同名连接会更新, 新名称会新增连接. 名称忽略 ASCII 大小写.
 
 | 参数 | 默认 | 说明 |
 |---|---:|---|
 | `--server` | 必填 | hub 地址, 也可用配置文件或 `MONITOR_SERVER` |
 | `--token` | 必填 | 节点 token, 也可用配置文件或 `MONITOR_TOKEN` |
-| `--service-name` | `monitor-agent` | Windows Service 名称 |
-| `--config` | `%ProgramData%\monitor-agent\agent.env` | 配置文件路径, 默认按服务名区分 |
+| `--service-name` | `monitor-agent` | 连接名, 兼容旧服务名 |
+| `--config` | `%ProgramData%\monitor-agent\agent.env` | 前台配置路径, 安装时用作导入源 |
 | `--interval` | 1 | 上报间隔, 1-3600 秒 |
 | `--iface` | 空 | 网卡选择, adapter alias 逗号分隔; 正向列表只统计列出的网卡, `-名称` 从默认统计集合中排除, 排除优先 |
 | `--nics` | 空 | 旧参数, 等价于只统计列出的 adapter alias |
