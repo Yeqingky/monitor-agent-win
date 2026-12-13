@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::Write,
-    os::windows::ffi::OsStringExt,
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -274,8 +274,26 @@ fn write_config(args: &Args) -> Result<()> {
         args.ifaces.spec(),
         if args.insecure { 1 } else { 0 },
     );
-    fs::write(&args.config_path, content)?;
-    harden_config(&args.config_path)
+    write_private(&args.config_path, content.as_bytes())
+}
+
+fn write_private(path: &Path, content: &[u8]) -> Result<()> {
+    // Harden a new empty file before writing secrets. Deny replacement and
+    // concurrent writes while icacls operates on the open file.
+    let pending = path.with_extension(format!("env.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new().write(true).create_new(true).share_mode(1).open(&pending)?;
+    let result = (|| -> Result<()> {
+        harden_config(&pending)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&pending, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(pending);
+    }
+    result
 }
 
 fn system_icacls_path() -> Result<PathBuf> {
