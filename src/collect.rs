@@ -258,6 +258,12 @@ impl Collector {
         }
     }
 
+    pub fn baseline(&mut self) {
+        self.prev_cpu = None;
+        self.load_at = None;
+        self.collect();
+    }
+
     pub fn collect(&mut self) -> Metrics {
         let (mem_total, mem_used, swap_total, swap_used) = memory();
         let (disk_total, disk_used) = disk_usage();
@@ -272,8 +278,7 @@ impl Collector {
         let boot_id = epoch(&self.boot_id, counted.iter().map(|(name, ..)| name.as_str()));
         let now = Instant::now();
         let (net_rx, net_tx) = self.net_rate(&counted, now);
-        let cpu = self.cpu_percent();
-        self.update_load(cpu, now);
+        let cpu = self.sample_cpu(system_times(), now);
         let (tcp, udp) = conn_counts();
         Metrics {
             boot_id,
@@ -297,11 +302,15 @@ impl Collector {
         }
     }
 
-    fn cpu_percent(&mut self) -> f32 {
-        let Some(now) = system_times() else { return 0.0 };
-        let pct = self.prev_cpu.map_or(0.0, |prev| busy_percent(prev, now));
-        self.prev_cpu = Some(now);
-        pct
+    fn sample_cpu(&mut self, times: Option<(u64, u64)>, now: Instant) -> f32 {
+        let previous = std::mem::replace(&mut self.prev_cpu, times);
+        let (Some(prev), Some(current)) = (previous, times) else { return 0.0 };
+        if current.0 <= prev.0 {
+            return 0.0;
+        }
+        let cpu = busy_percent(prev, current);
+        self.update_load(cpu, now);
+        cpu
     }
 
     fn update_load(&mut self, cpu: f32, now: Instant) {
@@ -720,6 +729,18 @@ fn firmware_named_hypervisor() -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn load_starts_with_the_first_measured_cpu_delta() {
+        let mut collector = Collector::new(Ifaces::default());
+        let now = Instant::now();
+        collector.sample_cpu(Some((100, 50)), now);
+        assert!(collector.load_at.is_none());
+        collector.sample_cpu(Some((200, 100)), now + std::time::Duration::from_secs(1));
+        assert_eq!(collector.load, [cpuinfo().1 as f32 / 2.0; 3]);
+        collector.baseline();
+        assert!(collector.load_at.is_none());
+    }
 
     #[test]
     fn busy_percent_uses_system_time_deltas() {

@@ -1002,7 +1002,7 @@ async fn session(
     // measures CPU and network over that second rather than over nothing --
     // all a freshly started process has -- or over the outage since the
     // previous session.
-    collector.collect();
+    collector.baseline();
     let mut ticker =
         tokio::time::interval_at(Instant::now() + Duration::from_secs(1), Duration::from_secs(interval));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
