@@ -400,18 +400,6 @@ fn prepare_binary_copy() -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((target, Some(pending)))
 }
 
-fn commit_binary_copy(pending: Option<&Path>, target: &Path) -> Result<()> {
-    let Some(pending) = pending else { return Ok(()) };
-    fs::copy(pending, target).with_context(|| {
-        format!(
-            "copy installed executable to {}; another monitor-agent service may still be running",
-            target.display()
-        )
-    })?;
-    fs::remove_file(pending)?;
-    Ok(())
-}
-
 fn service_info(args: &Args, binary_path: &Path) -> Result<ServiceInfo> {
     Ok(ServiceInfo {
         name: OsString::from(&args.service_name),
@@ -438,32 +426,6 @@ fn open_service(service_name: &str, access: ServiceAccess) -> Result<windows_ser
     Ok(manager.open_service(service_name, access)?)
 }
 
-fn stop_running_services() -> Result<Vec<String>> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let access = ServiceAccess::QUERY_STATUS | ServiceAccess::STOP;
-    let mut stopped = Vec::new();
-    for installation in services::installed()? {
-        let name = installation.name;
-        agent_log!("checking service {name} using {}", installation.config.display());
-        let Ok(service) = manager.open_service(&name, access) else { continue };
-        if service.query_status()?.current_state != ServiceState::Stopped {
-            stop_and_wait(&service, &name)?;
-            stopped.push(name);
-        }
-    }
-    Ok(stopped)
-}
-
-fn restart_services(names: &[String]) -> Result<()> {
-    for name in names {
-        let service = open_service(name, ServiceAccess::QUERY_STATUS | ServiceAccess::START)?;
-        if service.query_status()?.current_state == ServiceState::Stopped {
-            service.start::<&OsStr>(&[])?;
-        }
-    }
-    Ok(())
-}
-
 fn stop_and_wait(service: &windows_service::service::Service, service_name: &str) -> Result<()> {
     if service.query_status()?.current_state == ServiceState::Stopped {
         return Ok(());
@@ -478,36 +440,161 @@ fn stop_and_wait(service: &windows_service::service::Service, service_name: &str
     bail!("service {service_name} did not stop within 30 seconds")
 }
 
+fn install_lock() -> Result<fs::File> {
+    let path = installed_binary_path().with_extension("lock");
+    fs::create_dir_all(path.parent().context("missing install directory")?)?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(path)
+        .context("cannot lock agent installation")
+}
+
+fn start_and_wait(name: &str) -> Result<()> {
+    let service = open_service(name, ServiceAccess::QUERY_STATUS | ServiceAccess::START)?;
+    if service.query_status()?.current_state == ServiceState::Stopped {
+        service.start::<&OsStr>(&[])?;
+    }
+    for _ in 0..150 {
+        match service.query_status()?.current_state {
+            ServiceState::Running => return Ok(()),
+            ServiceState::Stopped => bail!("{name} stopped during startup"),
+            _ => std::thread::sleep(Duration::from_millis(200)),
+        }
+    }
+    bail!("{name} did not start within 30 seconds")
+}
+
 fn install_service(args: Args) -> Result<()> {
-    write_config(&args)?;
-    let (binary_path, pending_binary) = prepare_binary_copy()?;
+    let _lock = install_lock()?;
+    ws_url(&args.server, args.insecure)?;
+    let installations = services::installed()?;
+    let old_config = match fs::read(&args.config_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )?;
-    let info = service_info(&args, &binary_path)?;
     let access = ServiceAccess::QUERY_STATUS
         | ServiceAccess::CHANGE_CONFIG
         | ServiceAccess::START
         | ServiceAccess::STOP
         | ServiceAccess::DELETE;
-    let mut stopped_services = if pending_binary.is_some() { stop_running_services()? } else { Vec::new() };
-    let service = match manager.open_service(&args.service_name, access) {
-        Ok(service) => {
-            let was_running = service.query_status()?.current_state != ServiceState::Stopped;
-            stop_and_wait(&service, &args.service_name)?;
-            if was_running && !stopped_services.iter().any(|name| name == &args.service_name) {
-                stopped_services.push(args.service_name.clone());
+    let previous = installations.iter().find(|entry| entry.name.eq_ignore_ascii_case(&args.service_name));
+    let mut service = previous.map(|_| manager.open_service(&args.service_name, access)).transpose()?;
+    let (binary_path, pending) = prepare_binary_copy()?;
+    let backup = binary_path.with_extension("exe.rollback");
+    let mut stopped = Vec::new();
+    let mut backup_created = false;
+    let mut replaced = false;
+    let mut written = false;
+    let mut changed = false;
+    let mut started = Vec::new();
+    let result = (|| -> Result<()> {
+        if pending.is_some() && binary_path.try_exists()? {
+            fs::hard_link(&binary_path, &backup).context("cannot preserve previous executable")?;
+            backup_created = true;
+        }
+        for entry in &installations {
+            if pending.is_none() && !entry.name.eq_ignore_ascii_case(&args.service_name) {
+                continue;
             }
-            commit_binary_copy(pending_binary.as_deref(), &binary_path)?;
-            service
+            let instance = open_service(&entry.name, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?;
+            if instance.query_status()?.current_state != ServiceState::Stopped {
+                stopped.push(entry.name.clone());
+                stop_and_wait(&instance, &entry.name)?;
+            }
         }
-        Err(_) => {
-            commit_binary_copy(pending_binary.as_deref(), &binary_path)?;
-            manager.create_service(&info, access)?
+        if let Some(path) = &pending {
+            fs::rename(path, &binary_path).context("replace installed executable")?;
+            replaced = true;
         }
-    };
-    service.change_config(&info)?;
+        write_config(&args)?;
+        written = true;
+        let info = service_info(&args, &binary_path)?;
+        if let Some(existing) = &service {
+            existing.change_config(&info)?;
+        } else {
+            service = Some(manager.create_service(&info, access)?);
+        }
+        changed = true;
+        configure_recovery(service.as_ref().context("missing service handle")?)?;
+        started.push(args.service_name.clone());
+        start_and_wait(&args.service_name)?;
+        for name in &stopped {
+            if !name.eq_ignore_ascii_case(&args.service_name) {
+                started.push(name.clone());
+                start_and_wait(name)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Some(path) = pending {
+        let _ = fs::remove_file(path);
+    }
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        let mut recover = |result: Result<()>| {
+            if let Err(err) = result {
+                failures.push(format!("{err:#}"));
+            }
+        };
+        for name in started {
+            recover(stop_service(&name));
+        }
+        if changed {
+            if let Some(service) = service {
+                if let Some(old) = previous {
+                    let mut original = args.clone();
+                    original.config_path = old.config.clone();
+                    recover(
+                        service_info(&original, &binary_path)
+                            .and_then(|info| Ok(service.change_config(&info)?)),
+                    );
+                } else {
+                    recover(service.delete().map_err(Into::into));
+                }
+            }
+        }
+        if written {
+            recover(match old_config {
+                Some(bytes) => write_private(&args.config_path, &bytes),
+                None => fs::remove_file(&args.config_path).map_err(Into::into),
+            });
+        }
+        if replaced {
+            recover(
+                if backup_created {
+                    fs::rename(&backup, &binary_path)
+                } else {
+                    fs::remove_file(&binary_path)
+                }
+                .map_err(Into::into),
+            );
+        } else if backup_created {
+            recover(fs::remove_file(&backup).map_err(Into::into));
+        }
+        for name in stopped {
+            recover(start_and_wait(&name).with_context(|| format!("restart {name}")));
+        }
+        if !failures.is_empty() {
+            bail!("{error:#}. Recovery errors: {}", failures.join(", "));
+        }
+        return Err(error);
+    }
+    if backup_created {
+        fs::remove_file(backup)?;
+    }
+    println!("installed and started {}", args.service_name);
+    Ok(())
+}
+
+fn configure_recovery(service: &windows_service::service::Service) -> Result<()> {
     service.set_description(SERVICE_DESCRIPTION)?;
     service.set_delayed_auto_start(true)?;
     service.update_failure_actions(ServiceFailureActions {
@@ -522,13 +609,6 @@ fn install_service(args: Args) -> Result<()> {
         ]),
     })?;
     service.set_failure_actions_on_non_crash_failures(true)?;
-    if service.query_status()?.current_state == ServiceState::Stopped {
-        service.start::<&OsStr>(&[])?;
-    }
-    restart_services(&stopped_services)?;
-    println!("installed and started {}", args.service_name);
-    println!("binary: {}", binary_path.display());
-    println!("config: {}", args.config_path.display());
     Ok(())
 }
 
