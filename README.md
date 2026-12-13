@@ -12,6 +12,7 @@
 
 | 官方 agent | agent-win (当前项目) |
 |:---:|:---:|
+| [v1.3.1](https://github.com/monitor-probe/agent/releases/tag/v1.3.1) | [v1.3.1](https://github.com/Yeqingky/monitor-agent-win/releases/tag/v1.3.1) |
 | [v1.3.0](https://github.com/monitor-probe/agent/releases/tag/v1.3.0) | [v1.3.0](https://github.com/Yeqingky/monitor-agent-win/releases/tag/v1.3.0) |
 | [v1.2.4](https://github.com/monitor-probe/agent/releases/tag/v1.2.4) | [v1.2.4](https://github.com/Yeqingky/monitor-agent-win/releases/tag/v1.2.4) |
 | [v1.2.3](https://github.com/monitor-probe/agent/releases/tag/v1.2.3) | [v1.2.3](https://github.com/Yeqingky/monitor-agent-win/releases/tag/v1.2.3) |
@@ -26,6 +27,8 @@
 
 - `src/main.rs`: 参数解析, 配置文件, Windows Service 生命周期, WebSocket 会话, 重连退避和 TCP 探测任务.
 - `src/collect.rs`: 使用 Win32 system information, IP Helper, registry 和文件系统 API 采集指标.
+- `src/profiles.rs` 负责合并旧配置、管理连接和并发上报.
+- `src/services.rs` 负责发现已安装的 Windows 服务和读取旧配置路径.
 - `.github/workflows/ci.yml`: Windows GNU target 的格式检查, 类型检查和 Clippy.
 - `.github/workflows/release.yml`: Windows 静态 release 产物.
 
